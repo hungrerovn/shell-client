@@ -1,0 +1,4 @@
+/target
+/sc
+/sc-glibc
+*.log
