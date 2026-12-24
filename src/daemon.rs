@@ -51,6 +51,35 @@ fn log(msg: &str) {
     config::log(msg);
 }
 
+/// Removes the pid file on exit only if it still belongs to this process.
+struct PidGuard(u32);
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        if config::read_pid() == Some(self.0) {
+            config::remove_pid();
+        }
+    }
+}
+
+/// Ensures only one daemon runs per config file and claims the pid file.
+fn claim_pid() -> Result<PidGuard> {
+    let my_pid = std::process::id();
+    if let Some(pid) = config::read_pid() {
+        if pid != my_pid && config::pid_alive(pid) {
+            return Err(anyhow!("already running (pid {pid})"));
+        }
+        if pid == my_pid {
+            // Started by cmd_start, which already wrote our pid.
+            return Ok(PidGuard(my_pid));
+        }
+        config::remove_pid();
+    }
+    config::ensure_dir()?;
+    config::write_pid(my_pid)?;
+    Ok(PidGuard(my_pid))
+}
+
 #[cfg(not(target_os = "android"))]
 fn signal_daemon(sig: Signal) -> Result<()> {
     let pid = config::read_pid().ok_or_else(|| anyhow!("daemon not running"))?;
@@ -215,12 +244,14 @@ pub async fn run_daemon() -> Result<()> {
 
 #[cfg(not(target_os = "android"))]
 async fn run_daemon_linux() -> Result<()> {
+    // Fail fast if there is no config; cmd_start creates it before spawning.
+    DaemonConfig::load()?;
+    let _pid_guard = claim_pid()?;
     let _ = setsid();
-    config::ensure_dir()?;
-    config::write_pid(std::process::id())?;
     log("Daemon up");
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     loop {
@@ -228,11 +259,14 @@ async fn run_daemon_linux() -> Result<()> {
             Ok(c) => c,
             Err(e) => {
                 log(&format!("Config error: {e}"));
-                sleep(Duration::from_secs(5)).await;
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(5)) => {}
+                    _ = wait_shutdown(&mut term, &mut int) => break,
+                }
                 continue;
             }
         };
-        match serve_once(&cfg, &shutdown_tx, &mut term).await {
+        match serve_once(&cfg, &shutdown_tx, &mut term, &mut int).await {
             Ok(()) => {
                 if *shutdown_rx.borrow() { break; }
             }
@@ -243,17 +277,28 @@ async fn run_daemon_linux() -> Result<()> {
         }
         tokio::select! {
             _ = sleep(Duration::from_secs(2)) => {}
+            _ = wait_shutdown(&mut term, &mut int) => break,
         }
     }
     log("Daemon down");
-    config::remove_pid();
     Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+async fn wait_shutdown(
+    term: &mut tokio::signal::unix::Signal,
+    int: &mut tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
 }
 
 #[cfg(target_os = "android")]
 async fn run_daemon_android() -> Result<()> {
-    config::ensure_dir()?;
-    config::write_pid(std::process::id())?;
+    DaemonConfig::load()?;
+    let _pid_guard = claim_pid()?;
     log("Daemon up");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -280,7 +325,6 @@ async fn run_daemon_android() -> Result<()> {
         }
     }
     log("Daemon down");
-    config::remove_pid();
     Ok(())
 }
 
@@ -407,17 +451,27 @@ async fn serve_once(
     cfg: &DaemonConfig,
     shutdown_tx: &watch::Sender<bool>,
     term: &mut tokio::signal::unix::Signal,
+    int: &mut tokio::signal::unix::Signal,
 ) -> Result<()> {
     let secret = crypto::decode_secret(&cfg.private_key)?;
     let uri = cfg.server_url.clone();
     let mut req = uri.clone().into_client_request()?;
     req.headers_mut()
         .insert("X-Room-Key", HeaderValue::from_str(&cfg.id)?);
-    let (mut ws, _) = match tokio_tungstenite::connect_async(req).await {
-        Ok(v) => v,
-        Err(e) => {
-            log(&format!("Connect failed: {e:#}"));
-            return Err(anyhow!("connect failed"));
+    let connect = tokio_tungstenite::connect_async(req);
+    tokio::pin!(connect);
+    let (mut ws, _) = tokio::select! {
+        res = &mut connect => match res {
+            Ok(v) => v,
+            Err(e) => {
+                log(&format!("Connect failed: {e:#}"));
+                return Err(anyhow!("connect failed"));
+            }
+        },
+        _ = wait_shutdown(term, int) => {
+            log("Signal received");
+            let _ = shutdown_tx.send(true);
+            return Ok(());
         }
     };
     log(&format!("Connected to {uri}"));
@@ -601,8 +655,8 @@ async fn serve_once(
                     break;
                 }
             }
-            _ = term.recv() => {
-                log("SIGTERM: sending close");
+            _ = wait_shutdown(term, int) => {
+                log("Signal received: sending close");
                 let bye = Envelope::new("close", &my_from, None, seq);
                 let _ = ws.send(Message::Text(bye.to_json()?)).await;
                 let _ = shutdown_tx.send(true);
