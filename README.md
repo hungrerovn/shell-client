@@ -15,6 +15,16 @@ sudo apt install musl-tools
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
+Prebuilt static binaries are attached to GitHub Releases (tag `v*`):
+
+- `sc-x86_64` — Linux x86_64 (musl)
+- `sc-x86` — Linux 32-bit x86 (musl)
+
+```bash
+chmod +x sc-x86_64
+./sc-x86_64 --server start
+```
+
 ## Server
 
 ```bash
