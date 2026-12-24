@@ -9,8 +9,13 @@ use anyhow::{anyhow, Result};
 const USAGE: &str = "\
 sc - shell over HTTPS/WSS
 
+Usage:
+  sc -h | --help
+  sc -v | --version
+
 Server:
   sc --server start [--server-url <url>]
+  sc -s start [--server-url <url>]
   sc --server stop
   sc --server restart [--server-url <url>]
   sc --server passwd
@@ -30,13 +35,22 @@ async fn run() -> Result<()> {
 
     let mut i = 1;
     while i < args.len() {
-        if args[i] == "--server-url" {
+        let arg = args[i].as_str();
+        if arg == "--server-url" {
             i += 1;
             server_url = Some(
                 args.get(i)
                     .cloned()
                     .ok_or_else(|| anyhow!("missing url"))?,
             );
+        } else if arg == "-h" || arg == "--help" {
+            print!("{USAGE}");
+            return Ok(());
+        } else if arg == "-v" || arg == "--version" {
+            println!("sc {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        } else if arg == "-s" {
+            rest.push("--server".to_string());
         } else {
             rest.push(args[i].clone());
         }

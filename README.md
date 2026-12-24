@@ -29,6 +29,9 @@ chmod +x sc-x86_64
 
 ```bash
 sc --server start [--server-url <url>]   # create config + start daemon (quiet)
+sc -s start [--server-url <url>]         # same, -s is short for --server
+sc -h | --help
+sc -v | --version
 sc --server stop
 sc --server restart [--server-url <url>]
 sc --server passwd                       # reload without dropping sessions
