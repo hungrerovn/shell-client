@@ -21,12 +21,6 @@ jobs:
           - target: i686-unknown-linux-musl
             image: messense/rust-musl-cross:i686-musl
             name: sc-x86
-          - target: aarch64-unknown-linux-musl
-            image: messense/rust-musl-cross:aarch64-musl
-            name: sc-arm64
-          - target: armv7-unknown-linux-musleabihf
-            image: messense/rust-musl-cross:armv7-musleabihf
-            name: sc-arm32
 
     steps:
       - uses: actions/checkout@v4
@@ -41,49 +35,8 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}
 
-  build-android:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - aarch64-linux-android
-          - armv7-linux-androideabi
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust + Android target
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          targets: ${{ matrix.target }}
-      - name: Install Android NDK
-        run: |
-          cd /tmp
-          wget -q https://dl.google.com/android/repository/android-ndk-r27b-linux.zip
-          unzip -q android-ndk-r27b-linux.zip
-          echo "ANDROID_NDK_HOME=/tmp/android-ndk-r27b" >> $GITHUB_ENV
-          echo "/tmp/android-ndk-r27b/toolchains/llvm/prebuilt/linux-x86_64/bin" >> $GITHUB_PATH
-      - name: Build sc for Android (${{ matrix.target }})
-        env:
-          # API level 21 = Android 5.0, runs on old phones too
-          ANDROID_API_LEVEL: 21
-        run: |
-          case "${{ matrix.target }}" in
-            aarch64-linux-android) export CC=aarch64-linux-android${ANDROID_API_LEVEL}-clang ;;
-            armv7-linux-androideabi) export CC=armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang ;;
-          esac
-          target_upper=$(echo "${{ matrix.target }}" | tr '[:lower:]-' '[:upper:]_')
-          export CARGO_TARGET_${target_upper}_LINKER=$CC
-          cargo build --release --target ${{ matrix.target }}
-          mkdir -p dist
-          cp target/${{ matrix.target }}/release/sc dist/sc-android-${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sc-android-${{ matrix.target }}
-          path: dist/sc-android-${{ matrix.target }}
-
   release:
-    needs: [build-linux, build-android]
+    needs: [build-linux]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:
