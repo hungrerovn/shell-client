@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::sync::mpsc as std_mpsc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
-use tokio::time::{interval, sleep};
+use tokio::time::{interval, sleep, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
@@ -31,6 +31,7 @@ type DynMaster = Box<dyn MasterPty + Send>;
 struct ClientSession {
     crypto: Session,
     writer_tx: Option<std_mpsc::Sender<Vec<u8>>>,
+    last_seen: Instant,
     #[cfg(not(target_os = "android"))]
     master: Option<DynMaster>,
     #[cfg(not(target_os = "android"))]
@@ -535,20 +536,25 @@ async fn serve_once(
                                         ack.d = Some(inner.encode(&mut crypto, &ack)?);
                                         ws.send(Message::Text(ack.to_json()?)).await?;
                                         sessions.insert(env.from.clone(), ClientSession {
-                                            crypto, writer_tx: None, master: None, child: None,
+                                            crypto,
+                                            writer_tx: None,
+                                            last_seen: Instant::now(),
+                                            master: None,
+                                            child: None,
                                         });
                                         log(&format!("Session ok {}", env.from));
                                     }
                                     Err(e) => log(&format!("Session fail {}: {e}", env.from)),
                                 }
                             }
-                            "auth" | "data" | "resize" | "close" => {
+                            "auth" | "data" | "resize" | "ping" | "close" => {
                                 let Some(s) = sessions.get_mut(&env.from) else { continue };
                                 let Some(ref d) = env.d else { continue };
                                 let inner = match Inner::decode(&mut s.crypto, &env, d) {
                                     Ok(i) => i,
                                     Err(_) => { log(&format!("Decrypt fail {}", env.from)); sessions.remove(&env.from); continue; }
                                 };
+                                s.last_seen = Instant::now();
                                 let cid = env.from.clone();
                                 match inner.t.as_str() {
                                     "auth" => {
@@ -649,6 +655,16 @@ async fn serve_once(
                 }
             }
             _ = tick.tick() => {
+                let now = Instant::now();
+                let stale: Vec<String> = sessions
+                    .iter()
+                    .filter(|(_, s)| now.duration_since(s.last_seen) > Duration::from_secs(45))
+                    .map(|(cid, _)| cid.clone())
+                    .collect();
+                for cid in stale {
+                    log(&format!("Session timeout {cid}"));
+                    sessions.remove(&cid);
+                }
                 let alive = Envelope::new("alive", &my_from, None, seq);
                 seq += 1;
                 if ws.send(Message::Text(alive.to_json()?)).await.is_err() {
@@ -746,20 +762,24 @@ async fn serve_once(
                                         ack.d = Some(inner.encode(&mut crypto, &ack)?);
                                         ws.send(Message::Text(ack.to_json()?)).await?;
                                         sessions.insert(env.from.clone(), ClientSession {
-                                            crypto, writer_tx: None, child: None,
+                                            crypto,
+                                            writer_tx: None,
+                                            last_seen: Instant::now(),
+                                            child: None,
                                         });
                                         log(&format!("Session ok {}", env.from));
                                     }
                                     Err(e) => log(&format!("Session fail {}: {e}", env.from)),
                                 }
                             }
-                            "auth" | "data" | "close" => {
+                            "auth" | "data" | "ping" | "close" => {
                                 let Some(s) = sessions.get_mut(&env.from) else { continue };
                                 let Some(ref d) = env.d else { continue };
                                 let inner = match Inner::decode(&mut s.crypto, &env, d) {
                                     Ok(i) => i,
                                     Err(_) => { log(&format!("Decrypt fail {}", env.from)); sessions.remove(&env.from); continue; }
                                 };
+                                s.last_seen = Instant::now();
                                 let cid = env.from.clone();
                                 match inner.t.as_str() {
                                     "auth" => {
@@ -850,6 +870,16 @@ async fn serve_once(
                 }
             }
             _ = tick.tick() => {
+                let now = Instant::now();
+                let stale: Vec<String> = sessions
+                    .iter()
+                    .filter(|(_, s)| now.duration_since(s.last_seen) > Duration::from_secs(45))
+                    .map(|(cid, _)| cid.clone())
+                    .collect();
+                for cid in stale {
+                    log(&format!("Session timeout {cid}"));
+                    sessions.remove(&cid);
+                }
                 let alive = Envelope::new("alive", &my_from, None, seq);
                 seq += 1;
                 if ws.send(Message::Text(alive.to_json()?)).await.is_err() {

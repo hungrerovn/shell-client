@@ -74,7 +74,10 @@ On first connect, compare `[FINGERPOINT]` with `sc --server connect-info` on the
 6. Encrypted PTY stream (`portable-pty`, raw mode, resize, 16 KB chunks);
    AES-GCM AAD binds `t|from|to|n` to stop reordering/cross-talk.
 7. On `SIGTERM` daemon broadcasts `close` so clients exit immediately;
-   a 35 s watchdog covers hard kills.
+   a 35 s watchdog covers hard kills. Client resets terminal modes (raw, mouse
+   tracking, alternate screen, cursor) on exit even if the remote app was killed.
+8. Client sends an encrypted ping every 15 s; daemon drops idle sessions
+   (kills the shell and stops sending output) after ~45-60 s without pings.
 
 ## Errors
 

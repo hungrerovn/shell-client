@@ -804,7 +804,7 @@ dependencies = [
 
 [[package]]
 name = "sc"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "aes-gcm",
  "anyhow",

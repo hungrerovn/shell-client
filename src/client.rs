@@ -18,6 +18,12 @@ use crate::protocol::{is_heartbeat, Envelope, Inner, CHUNK};
 
 struct RawGuard;
 
+/// Restore terminal state even if the remote shell (htop, vim, ...) was killed
+/// abruptly and never got to send its own cleanup sequences.
+const TERM_RESET: &str = "\
+\x1b[?1000l\x1b[?1001l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\
+\x1b[?2004l\x1b[?1004l\x1b[?1049l\x1b[?47l\x1b[?25h\x1b[?1l\x1b>\x1b[0m";
+
 impl RawGuard {
     fn new() -> Result<Self> {
         #[cfg(not(target_os = "android"))]
@@ -28,6 +34,9 @@ impl RawGuard {
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        let _ = out.write_all(TERM_RESET.as_bytes());
+        let _ = out.flush();
         #[cfg(not(target_os = "android"))]
         let _ = terminal::disable_raw_mode();
     }
@@ -336,7 +345,18 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
                     }
                 }
                 _ = tick.tick() => {
-                    if ws.send(Message::Text("ping".into())).await.is_err() {
+                    let mut env = Envelope::new("ping", &client_from, Some(&server_from), seq);
+                    seq += 1;
+                    let inner = Inner {
+                        t: "ping".into(),
+                        proof: None,
+                        reason: None,
+                        b64: None,
+                        cols: None,
+                        rows: None,
+                    };
+                    env.d = Some(inner.encode(&mut session, &env)?);
+                    if ws.send(Message::Text(env.to_json()?)).await.is_err() {
                         lost = true;
                         break;
                     }
@@ -403,7 +423,18 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
                     }
                 }
                 _ = tick.tick() => {
-                    if ws.send(Message::Text("ping".into())).await.is_err() {
+                    let mut env = Envelope::new("ping", &client_from, Some(&server_from), seq);
+                    seq += 1;
+                    let inner = Inner {
+                        t: "ping".into(),
+                        proof: None,
+                        reason: None,
+                        b64: None,
+                        cols: None,
+                        rows: None,
+                    };
+                    env.d = Some(inner.encode(&mut session, &env)?);
+                    if ws.send(Message::Text(env.to_json()?)).await.is_err() {
                         lost = true;
                         break;
                     }
