@@ -6,7 +6,9 @@ use nix::sys::signal::{kill, Signal};
 #[cfg(not(target_os = "android"))]
 use nix::unistd::{setsid, Pid};
 #[cfg(not(target_os = "android"))]
-use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+#[cfg(not(target_os = "android"))]
+use portable_pty::Child as PtyChild;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -23,6 +25,7 @@ use crate::config::{self, DaemonConfig};
 use crate::crypto::{self, Session};
 use crate::protocol::{is_heartbeat, Envelope, Inner, CHUNK};
 
+#[cfg(not(target_os = "android"))]
 type DynMaster = Box<dyn MasterPty + Send>;
 
 struct ClientSession {
@@ -30,11 +33,10 @@ struct ClientSession {
     writer_tx: Option<std_mpsc::Sender<Vec<u8>>>,
     #[cfg(not(target_os = "android"))]
     master: Option<DynMaster>,
+    #[cfg(not(target_os = "android"))]
+    child: Option<Box<dyn PtyChild + Send + Sync>>,
     #[cfg(target_os = "android")]
-    child_stdin: Option<std::process::ChildStdin>,
-    #[cfg(target_os = "android")]
-    child_stdout: Option<std::process::ChildStdout>,
-    child: Option<Box<dyn Child + Send + Sync>>,
+    child: Option<std::process::Child>,
 }
 
 impl Drop for ClientSession {
@@ -287,7 +289,7 @@ fn spawn_pty(
     cid: String,
     pty_tx: mpsc::UnboundedSender<(String, Vec<u8>)>,
     done_tx: mpsc::UnboundedSender<String>,
-) -> Result<(std_mpsc::Sender<Vec<u8>>, DynMaster, Box<dyn Child + Send + Sync>)> {
+) -> Result<(std_mpsc::Sender<Vec<u8>>, DynMaster, Box<dyn PtyChild + Send + Sync>)> {
     let pty_system = native_pty_system();
     let size = PtySize {
         rows: 24,
@@ -340,7 +342,7 @@ fn spawn_pty(
     cid: String,
     pty_tx: mpsc::UnboundedSender<(String, Vec<u8>)>,
     done_tx: mpsc::UnboundedSender<String>,
-) -> Result<(std_mpsc::Sender<Vec<u8>>, std::process::ChildStdin, std::process::Child)> {
+) -> Result<(std_mpsc::Sender<Vec<u8>>, std::process::Child)> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/system/bin/sh".to_string());
     let mut cmd = std::process::Command::new(shell);
     if let Ok(home) = std::env::var("HOME") {
@@ -354,6 +356,7 @@ fn spawn_pty(
 
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let (wtx, wrx) = std_mpsc::channel::<Vec<u8>>();
 
     std::thread::spawn(move || {
@@ -361,6 +364,22 @@ fn spawn_pty(
         while let Ok(bytes) = wrx.recv() {
             if w.write_all(&bytes).is_err() || w.flush().is_err() {
                 break;
+            }
+        }
+    });
+    let stderr_tx = pty_tx.clone();
+    let stderr_cid = cid.clone();
+    std::thread::spawn(move || {
+        let mut reader = stderr;
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stderr_tx.send((stderr_cid.clone(), buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -380,7 +399,7 @@ fn spawn_pty(
         let _ = done_tx.send(cid);
     });
 
-    Ok((wtx, stdin, child))
+    Ok((wtx, child))
 }
 
 #[cfg(not(target_os = "android"))]
@@ -673,7 +692,7 @@ async fn serve_once(
                                         ack.d = Some(inner.encode(&mut crypto, &ack)?);
                                         ws.send(Message::Text(ack.to_json()?)).await?;
                                         sessions.insert(env.from.clone(), ClientSession {
-                                            crypto, writer_tx: None, child_stdin: None, child_stdout: None, child: None,
+                                            crypto, writer_tx: None, child: None,
                                         });
                                         log(&format!("Session ok {}", env.from));
                                     }
@@ -714,10 +733,9 @@ async fn serve_once(
                                         log(&format!("Auth {} {}", cid, if ok { "ok" } else { "fail" }));
                                         if ok && s.child.is_none() {
                                             match spawn_pty(cid.clone(), pty_tx.clone(), done_tx.clone()) {
-                                                Ok((wtx, stdin, child)) => {
+                                                Ok((wtx, child)) => {
                                                     if let Some(s) = sessions.get_mut(&cid) {
                                                         s.writer_tx = Some(wtx);
-                                                        s.child_stdin = Some(stdin);
                                                         s.child = Some(child);
                                                     }
                                                     log(&format!("Shell start {cid}"));
