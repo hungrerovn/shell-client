@@ -36,7 +36,6 @@ jobs:
             cargo build --release --target ${{ matrix.target }}
           mkdir -p dist
           cp target/${{ matrix.target }}/release/sc dist/${{ matrix.name }}
-          strip dist/${{ matrix.name }}
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
@@ -78,7 +77,6 @@ jobs:
           cargo build --release --target ${{ matrix.target }}
           mkdir -p dist
           cp target/${{ matrix.target }}/release/sc dist/sc-android-${{ matrix.target }}
-          strip dist/sc-android-${{ matrix.target }}
       - uses: actions/upload-artifact@v4
         with:
           name: sc-android-${{ matrix.target }}

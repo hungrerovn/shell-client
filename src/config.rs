@@ -1,6 +1,8 @@
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+#[cfg(not(target_os = "android"))]
 use nix::sys::signal::kill;
+#[cfg(not(target_os = "android"))]
 use nix::unistd::Pid;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -86,16 +88,18 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 /// Prefer /dev/tty (no echo); fallback to stdin when no controlling tty.
 pub fn prompt_pw(prompt: &str) -> Result<String> {
-    match rpassword::prompt_password(prompt) {
-        Ok(p) => Ok(p),
-        Err(_) => {
-            eprint!("{prompt}");
-            std::io::stderr().flush()?;
-            let mut line = String::new();
-            std::io::stdin().read_line(&mut line)?;
-            Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    #[cfg(not(target_os = "android"))]
+    {
+        match rpassword::prompt_password(prompt) {
+            Ok(p) => return Ok(p),
+            Err(_) => {}
         }
     }
+    eprint!("{prompt}");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
 pub fn log(msg: &str) {
@@ -313,6 +317,15 @@ pub fn read_pid() -> Option<u32> {
         .ok()
 }
 
+#[cfg(target_os = "android")]
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;

@@ -1,8 +1,11 @@
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
+#[cfg(not(target_os = "android"))]
 use nix::sys::signal::{kill, Signal};
+#[cfg(not(target_os = "android"))]
 use nix::unistd::{setsid, Pid};
+#[cfg(not(target_os = "android"))]
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -25,7 +28,12 @@ type DynMaster = Box<dyn MasterPty + Send>;
 struct ClientSession {
     crypto: Session,
     writer_tx: Option<std_mpsc::Sender<Vec<u8>>>,
+    #[cfg(not(target_os = "android"))]
     master: Option<DynMaster>,
+    #[cfg(target_os = "android")]
+    child_stdin: Option<std::process::ChildStdin>,
+    #[cfg(target_os = "android")]
+    child_stdout: Option<std::process::ChildStdout>,
     child: Option<Box<dyn Child + Send + Sync>>,
 }
 
@@ -41,6 +49,7 @@ fn log(msg: &str) {
     config::log(msg);
 }
 
+#[cfg(not(target_os = "android"))]
 fn signal_daemon(sig: Signal) -> Result<()> {
     let pid = config::read_pid().ok_or_else(|| anyhow!("daemon not running"))?;
     if !config::pid_alive(pid) {
@@ -81,7 +90,6 @@ pub fn cmd_start(server_url: Option<String>) -> Result<()> {
         log(&format!("Hub set to {}", cfg.server_url));
     }
 
-    // redirect daemon stdout/stderr into daemon.log
     let log_path = config::log_path()?;
     let out_file = OpenOptions::new()
         .create(true)
@@ -104,6 +112,30 @@ pub fn cmd_start(server_url: Option<String>) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+pub fn cmd_stop() -> Result<()> {
+    let pid = config::read_pid().ok_or_else(|| anyhow!("daemon not running"))?;
+    if !config::pid_alive(pid) {
+        config::remove_pid();
+        return Err(anyhow!("daemon not running"));
+    }
+    let status = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()?;
+    if !status.success() {
+        return Err(anyhow!("kill failed"));
+    }
+    if wait_stopped(pid, 3) {
+        config::remove_pid();
+        println!("Stopped");
+        Ok(())
+    } else {
+        Err(anyhow!("stop failed"))
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn cmd_stop() -> Result<()> {
     let pid = config::read_pid().ok_or_else(|| anyhow!("daemon not running"))?;
     if !config::pid_alive(pid) {
@@ -146,15 +178,12 @@ pub fn cmd_passwd() -> Result<()> {
     cfg.password_hash = hex::encode(crypto::hash_password(&pw, &salt)?);
     cfg.password_salt = B64.encode(salt);
     cfg.save()?;
-    let reloaded = if config::read_pid().map(config::pid_alive).unwrap_or(false) {
+    #[cfg(not(target_os = "android"))]
+    if config::read_pid().map(config::pid_alive).unwrap_or(false) {
         signal_daemon(Signal::SIGHUP)?;
-        true
-    } else {
-        false
-    };
+    }
     log("Password updated");
     println!("Password updated");
-    let _ = reloaded;
     Ok(())
 }
 
@@ -162,6 +191,7 @@ pub fn cmd_url(new_url: &str) -> Result<()> {
     let mut cfg = DaemonConfig::load()?;
     cfg.server_url = config::ws_url(new_url);
     cfg.save()?;
+    #[cfg(not(target_os = "android"))]
     if config::read_pid().map(config::pid_alive).unwrap_or(false) {
         signal_daemon(Signal::SIGHUP)?;
     }
@@ -171,12 +201,23 @@ pub fn cmd_url(new_url: &str) -> Result<()> {
 }
 
 pub async fn run_daemon() -> Result<()> {
+    #[cfg(not(target_os = "android"))]
+    {
+        run_daemon_linux().await
+    }
+    #[cfg(target_os = "android")]
+    {
+        run_daemon_android().await
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+async fn run_daemon_linux() -> Result<()> {
     let _ = setsid();
     config::ensure_dir()?;
     config::write_pid(std::process::id())?;
     log("Daemon up");
 
-    let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -189,21 +230,16 @@ pub async fn run_daemon() -> Result<()> {
                 continue;
             }
         };
-        tokio::select! {
-            r = serve_once(&cfg, &shutdown_tx, &mut term) => {
-                if let Err(e) = r {
-                    log(&format!("Hub error: {e}"));
-                }
+        match serve_once(&cfg, &shutdown_tx, &mut term).await {
+            Ok(()) => {
                 if *shutdown_rx.borrow() { break; }
             }
-            _ = hup.recv() => {
-                log("SIGHUP: reload");
-                continue;
+            Err(e) => {
+                log(&format!("Hub error: {e}"));
+                if *shutdown_rx.borrow() { break; }
             }
         }
         tokio::select! {
-            _ = hup.recv() => { log("SIGHUP: reload"); }
-            _ = term.recv() => break,
             _ = sleep(Duration::from_secs(2)) => {}
         }
     }
@@ -212,6 +248,41 @@ pub async fn run_daemon() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+async fn run_daemon_android() -> Result<()> {
+    config::ensure_dir()?;
+    config::write_pid(std::process::id())?;
+    log("Daemon up");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    loop {
+        let cfg = match DaemonConfig::load() {
+            Ok(c) => c,
+            Err(e) => {
+                log(&format!("Config error: {e}"));
+                sleep(Duration::from_secs(5)).await;
+                continue;
+            }
+        };
+        tokio::select! {
+            r = serve_once(&cfg, &shutdown_tx) => {
+                if let Err(e) = r {
+                    log(&format!("Hub error: {e}"));
+                }
+                if *shutdown_rx.borrow() { break; }
+            }
+        }
+        tokio::select! {
+            _ = sleep(Duration::from_secs(2)) => {}
+        }
+    }
+    log("Daemon down");
+    config::remove_pid();
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
 fn spawn_pty(
     cid: String,
     pty_tx: mpsc::UnboundedSender<(String, Vec<u8>)>,
@@ -264,6 +335,55 @@ fn spawn_pty(
     Ok((wtx, pair.master, child))
 }
 
+#[cfg(target_os = "android")]
+fn spawn_pty(
+    cid: String,
+    pty_tx: mpsc::UnboundedSender<(String, Vec<u8>)>,
+    done_tx: mpsc::UnboundedSender<String>,
+) -> Result<(std_mpsc::Sender<Vec<u8>>, std::process::ChildStdin, std::process::Child)> {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/system/bin/sh".to_string());
+    let mut cmd = std::process::Command::new(shell);
+    if let Ok(home) = std::env::var("HOME") {
+        cmd.current_dir(home);
+    }
+    cmd.env("TERM", "xterm-256color");
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (wtx, wrx) = std_mpsc::channel::<Vec<u8>>();
+
+    std::thread::spawn(move || {
+        let mut w = stdin;
+        while let Ok(bytes) = wrx.recv() {
+            if w.write_all(&bytes).is_err() || w.flush().is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        let mut reader = stdout;
+        let mut buf = [0u8; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if pty_tx.send((cid.clone(), buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(cid);
+    });
+
+    Ok((wtx, stdin, child))
+}
+
+#[cfg(not(target_os = "android"))]
 async fn serve_once(
     cfg: &DaemonConfig,
     shutdown_tx: &watch::Sender<bool>,
@@ -468,6 +588,201 @@ async fn serve_once(
                 let _ = ws.send(Message::Text(bye.to_json()?)).await;
                 let _ = shutdown_tx.send(true);
                 break;
+            }
+        }
+    }
+    log("Disconnected from hub");
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+async fn serve_once(
+    cfg: &DaemonConfig,
+    shutdown_tx: &watch::Sender<bool>,
+) -> Result<()> {
+    let secret = crypto::decode_secret(&cfg.private_key)?;
+    let uri = cfg.server_url.clone();
+    let mut req = uri.clone().into_client_request()?;
+    req.headers_mut()
+        .insert("X-Room-Key", HeaderValue::from_str(&cfg.id)?);
+    let (mut ws, _) = match tokio_tungstenite::connect_async(req).await {
+        Ok(v) => v,
+        Err(e) => {
+            log(&format!("Connect failed: {e:#}"));
+            return Err(anyhow!("connect failed"));
+        }
+    };
+    log(&format!("Connected to {uri}"));
+
+    let my_from = hex::encode(crypto::random_bytes(8));
+    let server_nonce = B64.encode(crypto::random_bytes(18));
+    let mut seq: u64 = 0;
+    let mut sessions: HashMap<String, ClientSession> = HashMap::new();
+    let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<String>();
+
+    let mut hello = Envelope::new("hello", &my_from, None, seq);
+    hello.role = Some("server".into());
+    hello.pubkey = Some(cfg.public_key.clone());
+    hello.nonce = Some(server_nonce.clone());
+    hello.salt = Some(cfg.password_salt.clone());
+    ws.send(Message::Text(hello.to_json()?)).await?;
+    seq += 1;
+
+    let mut tick = interval(Duration::from_secs(15));
+    loop {
+        tokio::select! {
+            msg = ws.next() => {
+                let Some(msg) = msg else { break };
+                match msg? {
+                    Message::Text(t) => {
+                        if is_heartbeat(&t) { continue; }
+                        let env: Envelope = match serde_json::from_str(&t) {
+                            Ok(e) => e,
+                            Err(_) => continue,
+                        };
+                        if env.from == my_from { continue; }
+                        if let Some(ref to) = env.to {
+                            if to != &my_from { continue; }
+                        }
+
+                        match env.t.as_str() {
+                            "discover" => {
+                                let mut h = Envelope::new("hello", &my_from, Some(&env.from), seq);
+                                seq += 1;
+                                h.role = Some("server".into());
+                                h.pubkey = Some(cfg.public_key.clone());
+                                h.nonce = Some(server_nonce.clone());
+                                h.salt = Some(cfg.password_salt.clone());
+                                ws.send(Message::Text(h.to_json()?)).await?;
+                                log(&format!("Discover from {}", env.from));
+                            }
+                            "session" => {
+                                if sessions.contains_key(&env.from) { continue; }
+                                let (Some(eph), Some(payload), Some(client_nonce)) =
+                                    (env.eph.as_deref(), env.d.as_deref(), env.nonce.as_deref())
+                                else { continue };
+                                match crypto::server_handshake(
+                                    &secret, &cfg.public_key, &server_nonce, &cfg.id,
+                                    eph, payload, client_nonce,
+                                ) {
+                                    Ok(mut crypto) => {
+                                        let mut ack = Envelope::new("session_ok", &my_from, Some(&env.from), seq);
+                                        seq += 1;
+                                        let inner = Inner { t: "ok".into(), proof: None, reason: None, b64: None, cols: None, rows: None };
+                                        ack.d = Some(inner.encode(&mut crypto, &ack)?);
+                                        ws.send(Message::Text(ack.to_json()?)).await?;
+                                        sessions.insert(env.from.clone(), ClientSession {
+                                            crypto, writer_tx: None, child_stdin: None, child_stdout: None, child: None,
+                                        });
+                                        log(&format!("Session ok {}", env.from));
+                                    }
+                                    Err(e) => log(&format!("Session fail {}: {e}", env.from)),
+                                }
+                            }
+                            "auth" | "data" | "close" => {
+                                let Some(s) = sessions.get_mut(&env.from) else { continue };
+                                let Some(ref d) = env.d else { continue };
+                                let inner = match Inner::decode(&mut s.crypto, &env, d) {
+                                    Ok(i) => i,
+                                    Err(_) => { log(&format!("Decrypt fail {}", env.from)); sessions.remove(&env.from); continue; }
+                                };
+                                let cid = env.from.clone();
+                                match inner.t.as_str() {
+                                    "auth" => {
+                                        let expected = match hex::decode(&cfg.password_hash) {
+                                            Ok(b) => b,
+                                            Err(_) => continue,
+                                        };
+                                        let given = inner.proof.as_deref()
+                                            .and_then(|p| hex::decode(p).ok())
+                                            .unwrap_or_default();
+                                        let ok = crypto::ct_eq(&expected, &given);
+                                        let resp_t = if ok { "auth_ok" } else { "auth_fail" };
+                                        let mut resp = Envelope::new(resp_t, &my_from, Some(&cid), seq);
+                                        seq += 1;
+                                        let inner_resp = Inner {
+                                            t: resp_t.into(),
+                                            proof: None,
+                                            reason: if ok { None } else { Some("Bad password".into()) },
+                                            b64: None, cols: None, rows: None,
+                                        };
+                                        resp.d = Some(inner_resp.encode(&mut s.crypto, &resp)?);
+                                        if let Err(e) = ws.send(Message::Text(resp.to_json()?)).await {
+                                            return Err(e.into());
+                                        }
+                                        log(&format!("Auth {} {}", cid, if ok { "ok" } else { "fail" }));
+                                        if ok && s.child.is_none() {
+                                            match spawn_pty(cid.clone(), pty_tx.clone(), done_tx.clone()) {
+                                                Ok((wtx, stdin, child)) => {
+                                                    if let Some(s) = sessions.get_mut(&cid) {
+                                                        s.writer_tx = Some(wtx);
+                                                        s.child_stdin = Some(stdin);
+                                                        s.child = Some(child);
+                                                    }
+                                                    log(&format!("Shell start {cid}"));
+                                                }
+                                                Err(e) => log(&format!("PTY fail {cid}: {e}")),
+                                            }
+                                        }
+                                    }
+                                    "data" => {
+                                        if let (Some(bytes_b64), Some(wtx)) = (inner.b64.as_deref(), s.writer_tx.as_ref()) {
+                                            if let Ok(bytes) = B64.decode(bytes_b64) {
+                                                let _ = wtx.send(bytes);
+                                            }
+                                        }
+                                    }
+                                    "close" => {
+                                        log(&format!("Close {}", cid));
+                                        sessions.remove(&cid);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Message::Binary(_) | Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+                    Message::Close(_) => break,
+                }
+            }
+            Some((cid, bytes)) = pty_rx.recv() => {
+                let Some(s) = sessions.get_mut(&cid) else { continue };
+                for chunk in bytes.chunks(CHUNK) {
+                    let mut env = Envelope::new("data", &my_from, Some(&cid), seq);
+                    seq += 1;
+                    let inner = Inner {
+                        t: "data".into(), proof: None, reason: None,
+                        b64: Some(B64.encode(chunk)), cols: None, rows: None,
+                    };
+                    match inner.encode(&mut s.crypto, &env) {
+                        Ok(d) => { env.d = Some(d); }
+                        Err(_) => { sessions.remove(&cid); break; }
+                    }
+                    if ws.send(Message::Text(env.to_json()?)).await.is_err() {
+                        return Err(anyhow!("disconnected"));
+                    }
+                }
+            }
+            Some(cid) = done_rx.recv() => {
+                log(&format!("Shell end {cid}"));
+                if let Some(mut s) = sessions.remove(&cid) {
+                    let mut env = Envelope::new("close", &my_from, Some(&cid), seq);
+                    seq += 1;
+                    let inner = Inner { t: "close".into(), proof: None, reason: None, b64: None, cols: None, rows: None };
+                    if let Ok(d) = inner.encode(&mut s.crypto, &env) {
+                        env.d = Some(d);
+                        let _ = ws.send(Message::Text(env.to_json()?)).await;
+                    }
+                }
+            }
+            _ = tick.tick() => {
+                let alive = Envelope::new("alive", &my_from, None, seq);
+                seq += 1;
+                if ws.send(Message::Text(alive.to_json()?)).await.is_err() {
+                    break;
+                }
             }
         }
     }

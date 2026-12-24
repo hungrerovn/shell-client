@@ -1,6 +1,5 @@
 use anyhow::{anyhow, bail, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use crossterm::terminal;
 use futures_util::{SinkExt, Stream, StreamExt};
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -10,6 +9,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
+#[cfg(not(target_os = "android"))]
+use crossterm::terminal;
+
 use crate::config::{self, KnownServers, DEFAULT_HUB};
 use crate::crypto;
 use crate::protocol::{is_heartbeat, Envelope, Inner, CHUNK};
@@ -18,6 +20,7 @@ struct RawGuard;
 
 impl RawGuard {
     fn new() -> Result<Self> {
+        #[cfg(not(target_os = "android"))]
         terminal::enable_raw_mode()?;
         Ok(Self)
     }
@@ -25,6 +28,7 @@ impl RawGuard {
 
 impl Drop for RawGuard {
     fn drop(&mut self) {
+        #[cfg(not(target_os = "android"))]
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -35,9 +39,7 @@ fn validate_id(id: &str) -> Result<()> {
         || b[3] != b':'
         || b[7] != b':'
         || b[11] != b':'
-        || !b.iter().enumerate().all(|(i, c)| {
-            i == 3 || i == 7 || i == 11 || c.is_ascii_digit()
-        })
+        || !b.iter().enumerate().all(|(i, c)| i == 3 || i == 7 || i == 11 || c.is_ascii_digit())
     {
         bail!("invalid id (use 000:000:000:000)");
     }
@@ -101,7 +103,6 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
         Err(_) => bail!("connect failed"),
     };
 
-    // poke daemon to reply with hello
     let discover = Envelope::new("discover", &client_from, None, 0);
     ws.send(Message::Text(discover.to_json()?)).await?;
 
@@ -123,8 +124,7 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
                 None => bail!("disconnected"),
             }
         }
-    })
-    .await
+    }).await
     .map_err(|_| anyhow!("connect timeout"))??;
 
     let server_from = hello.from.clone();
@@ -157,7 +157,6 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
         }
     }
 
-    // seal session key with server public key
     let (mut session, client_nonce, eph_b64, sealed_b64) =
         crypto::client_handshake(&pubkey, &server_nonce, id)?;
 
@@ -172,10 +171,9 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
     let ack_inner = Inner::decode(&mut session, &ack, ack_d)
         .map_err(|_| anyhow!("handshake failed"))?;
     if ack_inner.t != "ok" {
-        bail!("Handshake failed");
+        bail!("handshake failed");
     }
 
-    // password, up to 3 tries
     let salt_bytes = B64.decode(&salt).map_err(|_| anyhow!("bad handshake"))?;
     let mut seq: u64 = 2;
     let mut authed = false;
@@ -220,7 +218,14 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
 
     let _raw = RawGuard::new()?;
 
-    let (cols, rows) = terminal::size().unwrap_or((80, 24));
+    let (cols, rows) = {
+        #[cfg(not(target_os = "android"))]
+        let size = terminal::size().unwrap_or((80, 24));
+        #[cfg(target_os = "android")]
+        let size = (80, 24);
+        size
+    };
+
     let mut resize = Envelope::new("resize", &client_from, Some(&server_from), seq);
     seq += 1;
     let ri = Inner {
@@ -251,6 +256,7 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
         }
     });
 
+    #[cfg(not(target_os = "android"))]
     let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
     let mut tick = interval(Duration::from_secs(15));
     let mut watchdog = Box::pin(sleep(Duration::from_secs(35)));
@@ -258,84 +264,154 @@ pub async fn run(id: &str, server_url_flag: Option<String>) -> Result<()> {
     let mut lost = false;
 
     loop {
-        tokio::select! {
-            msg = ws.next() => {
-                let Some(msg) = msg else { lost = true; break };
-                match msg? {
-                    Message::Text(t) => {
-                        if is_heartbeat(&t) { continue; }
-                        let env: Envelope = match serde_json::from_str(&t) {
-                            Ok(e) => e,
-                            Err(_) => continue,
-                        };
-                        if env.from != server_from { continue; }
-                        if let Some(ref to) = env.to {
-                            if to != &client_from { continue; }
-                        }
-                        if env.t == "alive" {
+        #[cfg(not(target_os = "android"))]
+        {
+            tokio::select! {
+                msg = ws.next() => {
+                    let Some(msg) = msg else { lost = true; break };
+                    match msg? {
+                        Message::Text(t) => {
+                            if is_heartbeat(&t) { continue; }
+                            let env: Envelope = match serde_json::from_str(&t) {
+                                Ok(e) => e,
+                                Err(_) => continue,
+                            };
+                            if env.from != server_from { continue; }
+                            if let Some(ref to) = env.to {
+                                if to != &client_from { continue; }
+                            }
+                            if env.t == "alive" {
+                                watchdog.as_mut().reset(Instant::now() + Duration::from_secs(35));
+                                continue;
+                            }
+                            if env.t == "close" { break; }
+                            if env.t != "data" { continue; }
                             watchdog.as_mut().reset(Instant::now() + Duration::from_secs(35));
-                            continue;
-                        }
-                        if env.t == "close" { break; }
-                        if env.t != "data" { continue; }
-                        watchdog.as_mut().reset(Instant::now() + Duration::from_secs(35));
-                        let Some(ref d) = env.d else { continue };
-                        let inner = match Inner::decode(&mut session, &env, d) {
-                            Ok(i) => i,
-                            Err(_) => continue,
-                        };
-                        if let Some(b64) = inner.b64 {
-                            if let Ok(bytes) = B64.decode(b64) {
-                                out.write_all(&bytes)?;
-                                out.flush()?;
+                            let Some(ref d) = env.d else { continue };
+                            let inner = match Inner::decode(&mut session, &env, d) {
+                                Ok(i) => i,
+                                Err(_) => continue,
+                            };
+                            if let Some(b64) = inner.b64 {
+                                if let Ok(bytes) = B64.decode(b64) {
+                                    out.write_all(&bytes)?;
+                                    out.flush()?;
+                                }
                             }
                         }
+                        Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                        Message::Close(_) => break,
                     }
-                    Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
-                    Message::Close(_) => break,
                 }
-            }
-            Some(bytes) = stdin_rx.recv() => {
-                for chunk in bytes.chunks(CHUNK) {
-                    let mut env = Envelope::new("data", &client_from, Some(&server_from), seq);
-                    seq += 1;
-                    let inner = Inner {
-                        t: "data".into(),
-                        proof: None,
-                        reason: None,
-                        b64: Some(B64.encode(chunk)),
-                        cols: None,
-                        rows: None,
-                    };
-                    env.d = Some(inner.encode(&mut session, &env)?);
-                    ws.send(Message::Text(env.to_json()?)).await?;
+                Some(bytes) = stdin_rx.recv() => {
+                    for chunk in bytes.chunks(CHUNK) {
+                        let mut env = Envelope::new("data", &client_from, Some(&server_from), seq);
+                        seq += 1;
+                        let inner = Inner {
+                            t: "data".into(),
+                            proof: None,
+                            reason: None,
+                            b64: Some(B64.encode(chunk)),
+                            cols: None,
+                            rows: None,
+                        };
+                        env.d = Some(inner.encode(&mut session, &env)?);
+                        ws.send(Message::Text(env.to_json()?)).await?;
+                    }
                 }
-            }
-            _ = winch.recv() => {
-                if let Ok((cols, rows)) = terminal::size() {
-                    let mut env = Envelope::new("resize", &client_from, Some(&server_from), seq);
-                    seq += 1;
-                    let inner = Inner {
-                        t: "resize".into(),
-                        proof: None,
-                        reason: None,
-                        b64: None,
-                        cols: Some(cols),
-                        rows: Some(rows),
-                    };
-                    env.d = Some(inner.encode(&mut session, &env)?);
-                    ws.send(Message::Text(env.to_json()?)).await?;
+                _ = winch.recv() => {
+                    if let Ok((cols, rows)) = terminal::size() {
+                        let mut env = Envelope::new("resize", &client_from, Some(&server_from), seq);
+                        seq += 1;
+                        let inner = Inner {
+                            t: "resize".into(),
+                            proof: None,
+                            reason: None,
+                            b64: None,
+                            cols: Some(cols),
+                            rows: Some(rows),
+                        };
+                        env.d = Some(inner.encode(&mut session, &env)?);
+                        ws.send(Message::Text(env.to_json()?)).await?;
+                    }
                 }
-            }
-            _ = tick.tick() => {
-                if ws.send(Message::Text("ping".into())).await.is_err() {
+                _ = tick.tick() => {
+                    if ws.send(Message::Text("ping".into())).await.is_err() {
+                        lost = true;
+                        break;
+                    }
+                }
+                _ = watchdog.as_mut() => {
                     lost = true;
                     break;
                 }
             }
-            _ = watchdog.as_mut() => {
-                lost = true;
-                break;
+        }
+        #[cfg(target_os = "android")]
+        {
+            tokio::select! {
+                msg = ws.next() => {
+                    let Some(msg) = msg else { lost = true; break };
+                    match msg? {
+                        Message::Text(t) => {
+                            if is_heartbeat(&t) { continue; }
+                            let env: Envelope = match serde_json::from_str(&t) {
+                                Ok(e) => e,
+                                Err(_) => continue,
+                            };
+                            if env.from != server_from { continue; }
+                            if let Some(ref to) = env.to {
+                                if to != &client_from { continue; }
+                            }
+                            if env.t == "alive" {
+                                watchdog.as_mut().reset(Instant::now() + Duration::from_secs(35));
+                                continue;
+                            }
+                            if env.t == "close" { break; }
+                            if env.t != "data" { continue; }
+                            watchdog.as_mut().reset(Instant::now() + Duration::from_secs(35));
+                            let Some(ref d) = env.d else { continue };
+                            let inner = match Inner::decode(&mut session, &env, d) {
+                                Ok(i) => i,
+                                Err(_) => continue,
+                            };
+                            if let Some(b64) = inner.b64 {
+                                if let Ok(bytes) = B64.decode(b64) {
+                                    out.write_all(&bytes)?;
+                                    out.flush()?;
+                                }
+                            }
+                        }
+                        Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_) => {}
+                        Message::Close(_) => break,
+                    }
+                }
+                Some(bytes) = stdin_rx.recv() => {
+                    for chunk in bytes.chunks(CHUNK) {
+                        let mut env = Envelope::new("data", &client_from, Some(&server_from), seq);
+                        seq += 1;
+                        let inner = Inner {
+                            t: "data".into(),
+                            proof: None,
+                            reason: None,
+                            b64: Some(B64.encode(chunk)),
+                            cols: None,
+                            rows: None,
+                        };
+                        env.d = Some(inner.encode(&mut session, &env)?);
+                        ws.send(Message::Text(env.to_json()?)).await?;
+                    }
+                }
+                _ = tick.tick() => {
+                    if ws.send(Message::Text("ping".into())).await.is_err() {
+                        lost = true;
+                        break;
+                    }
+                }
+                _ = watchdog.as_mut() => {
+                    lost = true;
+                    break;
+                }
             }
         }
     }
